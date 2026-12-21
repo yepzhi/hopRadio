@@ -147,63 +147,11 @@ function App() {
     return () => clearInterval(interval);
   }, [isServerSleeping]);
 
-  // Poll for listener count
+  // Serverless 24/7 mode — no Hugging Face polling or server sleeping banners needed
   useEffect(() => {
-    const fetchListeners = async () => {
-      // Don't overwrite metadata if we are offline
-      if (isOfflineMode) return;
-
-      try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 2500);
-
-        const res = await fetch('https://yepzhi-hopradio-sync.hf.space/', { signal: controller.signal });
-        clearTimeout(timeoutId);
-
-        if (res.ok) {
-          const data = await res.json();
-          setListeners(data.listeners || 0);
-          // Auto-update track info from server (Metadata Sync)
-          if (data.now_playing) {
-            // v3.0.11: Introduce 30s delay if track changes (to match audio buffer)
-            const newTitle = data.now_playing.title;
-
-            setTrack(prevTrack => {
-              if (!prevTrack || prevTrack.title === newTitle) {
-                return data.now_playing;
-              }
-
-              setTimeout(() => {
-                setTrack(data.now_playing);
-              }, 30000); // 30 seconds delay
-
-              return prevTrack;
-            });
-          }
-
-          if (data.next_playing) {
-            setNextTrack(data.next_playing);
-          }
-        } else {
-          // Response not OK (e.g. 503 Server Sleeping)
-          // NEVER show server sleeping banner if music is already running!
-          if (!isPlaying && isBuffering && !sleepBannerDismissed) {
-            setIsServerSleeping(true);
-          }
-        }
-      } catch (e) {
-        // Fetch failed or timed out (Server Sleeping / Cold Boot)
-        // NEVER show server sleeping banner if music is already running!
-        if (!isPlaying && isBuffering && !sleepBannerDismissed) {
-          setIsServerSleeping(true);
-        }
-      }
-    };
-
-    fetchListeners();
-    const interval = setInterval(fetchListeners, 5000); // Poll every 5s for faster metadata updates
-    return () => clearInterval(interval);
-  }, [isOfflineMode, isPlaying, isBuffering]);
+    setIsServerSleeping(false);
+    setListeners(1);
+  }, []);
 
   // Check for existing offline data on load
   useEffect(() => {
@@ -222,11 +170,14 @@ function App() {
     setOfflineProgress(0);
 
     try {
-      // 1. Get List
-      const res = await fetch('https://yepzhi-hopradio-sync.hf.space/api/offline-queue');
-      if (!res.ok) throw new Error('Failed to fetch queue');
+      // 1. Get List directly from static playlist.json (zero Hugging Face)
+      const res = await fetch(`${import.meta.env.BASE_URL}playlist.json?v=3`);
+      if (!res.ok) throw new Error('Failed to fetch playlist');
       const data = await res.json();
-      const queue = data.queue; // Array of { download_url, ... }
+      const queue = (data.tracks || []).slice(0, 20).map(t => ({
+        ...t,
+        download_url: `${import.meta.env.BASE_URL}tracks/${encodeURIComponent(t.file)}`
+      }));
 
       const cache = await caches.open('hopradio-v1');
       let completed = 0;
