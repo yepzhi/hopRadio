@@ -241,7 +241,15 @@ export const radio = new class RadioEngine {
         this.currentTrack = pos.track;
         this.nextTrack = pos.nextTrack;
         if (changed) {
-            if (this.onTrackChange) this.onTrackChange({ title: pos.track.title, artist: pos.track.artist });
+            const startedAt = Math.floor(Date.now() / 1000 - pos.offset);
+            if (this.onTrackChange) {
+                this.onTrackChange({
+                    title: pos.track.title,
+                    artist: pos.track.artist,
+                    duration: pos.track.duration,
+                    started_at: startedAt
+                });
+            }
             if (this.onNextTrackUpdate && pos.nextTrack) {
                 this.onNextTrackUpdate({ title: pos.nextTrack.title, artist: pos.nextTrack.artist });
             }
@@ -262,7 +270,15 @@ export const radio = new class RadioEngine {
         this.currentTrack = pos.track;
         this.nextTrack = pos.nextTrack;
 
-        if (this.onTrackChange) this.onTrackChange({ title: pos.track.title, artist: pos.track.artist });
+        const startedAt = Math.floor(Date.now() / 1000 - pos.offset);
+        if (this.onTrackChange) {
+            this.onTrackChange({
+                title: pos.track.title,
+                artist: pos.track.artist,
+                duration: pos.track.duration,
+                started_at: startedAt
+            });
+        }
         if (this.onNextTrackUpdate && pos.nextTrack) {
             this.onNextTrackUpdate({ title: pos.nextTrack.title, artist: pos.nextTrack.artist });
         }
@@ -363,16 +379,22 @@ export const radio = new class RadioEngine {
 
     _startStatsTicker() {
         this._stopStatsTicker();
-        this._statsInterval = setInterval(() => {
-            if (!this.isPlaying) return;
-            this.sessionTotalBytes += 24000;
+        const emit = () => {
             if (this.onNetworkStats) {
                 this.onNetworkStats({
-                    bitrate: this.currentQuality === '192' ? 192 : 320,
+                    total: this.sessionTotalBytes,
                     totalBytes: this.sessionTotalBytes,
+                    speed: 40000,
+                    bitrate: 320,
                     buffered: this.audio?.buffered?.length ? 10 : 0
                 });
             }
+        };
+        emit();
+        this._statsInterval = setInterval(() => {
+            if (!this.isPlaying) return;
+            this.sessionTotalBytes += 40000; // 320 kbps = 40 KB/s
+            emit();
         }, 1000);
     }
 

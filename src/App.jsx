@@ -17,11 +17,9 @@ const DataMonitor = ({ isPlaying, quality }) => {
 
   if (!isPlaying) return null;
 
-  const info = quality === '192'
-    ? { rate: '192kbps', cons: '1.4 MB/min' }
-    : { rate: '320kbps', cons: '2.4 MB/min' };
+  const info = { rate: 'HQ 320kbps', cons: '2.4 MB/min' };
 
-  const totalMB = (totalBytes / (1024 * 1024)).toFixed(0);
+  const totalMB = (Number(totalBytes || 0) / (1024 * 1024)).toFixed(1);
 
   return (
     <div className="flex flex-col items-start mt-2 space-y-0.5 animate-in fade-in duration-700">
@@ -649,9 +647,9 @@ function App() {
           <img src="/hopRadio/hd-logo.png" alt="HD Radio" className={`h-5 opacity-90 mt-1 ${isOfflineMode ? 'grayscale brightness-50' : ''}`} />
           {/* Timer - Force Right Side (v3.0.11) */}
           {track && track.duration > 0 && (
-            <div className="flex flex-col items-end mt-2 opacity-80">
-              <span className="text-[8px] text-gray-500 font-bold tracking-wider">Ends in:</span>
-              <span className="text-[8px] text-red-500 font-mono tracking-wider">
+            <div className="flex flex-col items-end mt-2 opacity-90">
+              <span className="text-[9px] text-gray-400 font-bold tracking-wider uppercase">Ends in</span>
+              <span className="text-[11px] text-red-400 font-mono font-bold tracking-wider">
                 <CountdownTimer startedAt={track.started_at} duration={track.duration} />
               </span>
             </div>
@@ -755,16 +753,14 @@ function App() {
           (isPlaying || isBuffering) && !isOfflineMode && (
             <div className="w-full max-w-[350px] flex justify-end px-4 -mt-3 mb-0 z-30 pointer-events-auto relative">
               <div className="flex items-center gap-2">
-                {/* Toggle */}
-                <button
-                  onClick={toggleQuality}
-                  className="px-3 py-1 rounded-full bg-black/40 hover:bg-black/60 text-[9px] font-bold text-gray-400 hover:text-white border border-white/5 hover:border-white/20 shadow-lg backdrop-blur-md transition-all active:scale-95 uppercase tracking-wider flex items-center gap-2"
-                  title="Switch Audio Quality"
+                {/* Single HQ Stream Badge */}
+                <span
+                  className="px-3 py-1 rounded-full bg-black/40 text-[9px] font-bold text-green-400 border border-white/10 shadow-lg backdrop-blur-md uppercase tracking-wider flex items-center gap-1.5"
+                  title="HQ Audio Stream"
                 >
-                  <span className={quality === '320' ? 'text-green-400' : 'text-gray-600'}>HQ</span>
-                  <span className="text-gray-600">/</span>
-                  <span className={quality === '192' ? 'text-yellow-400' : 'text-gray-600'}>ECO</span>
-                </button>
+                  <span className="w-1.5 h-1.5 rounded-full bg-green-400"></span>
+                  <span>HQ</span>
+                </span>
 
                 {/* Info Button (Press-to-Hold) */}
                 <button
