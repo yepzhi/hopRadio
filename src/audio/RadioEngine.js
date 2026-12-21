@@ -553,7 +553,7 @@ export const radio = new class RadioEngine {
         if (this.onTrackChange) this.onTrackChange({ title: item.title, artist: item.artist });
         if (this.onNextTrackUpdate && next) this.onNextTrackUpdate({ title: next.title, artist: next.artist });
         this._ensureAudioElement();
-        this.audio.src = item.download_url || this._trackUrl(item.file);
+        this.audio.src = item.blobUrl || item.download_url || this._trackUrl(item.file);
         this.audio.play().catch(() => {});
     }
 

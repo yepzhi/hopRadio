@@ -169,14 +169,22 @@ function App() {
     setOfflineProgress(0);
 
     try {
-      // 1. Get List directly from static playlist.json (zero Hugging Face)
-      const res = await fetch(`${import.meta.env.BASE_URL}playlist.json?v=3`);
+      // 1. Get List directly from static playlist.json (select ~1 full hour >= 3600s)
+      const res = await fetch(`${import.meta.env.BASE_URL}playlist.json?v=4`);
       if (!res.ok) throw new Error('Failed to fetch playlist');
       const data = await res.json();
-      const queue = (data.tracks || []).slice(0, 20).map(t => ({
-        ...t,
-        download_url: `${import.meta.env.BASE_URL}tracks/${encodeURIComponent(t.file)}`
-      }));
+      const allTracks = data.tracks || [];
+      const selected = [];
+      let accSec = 0;
+      for (const t of allTracks) {
+        selected.push({
+          ...t,
+          download_url: `${import.meta.env.BASE_URL}tracks/${encodeURIComponent(t.file)}`
+        });
+        accSec += Number(t.duration || 180);
+        if (accSec >= 3600) break;
+      }
+      const queue = selected;
 
       const cache = await caches.open('hopradio-v1');
       let completed = 0;
@@ -873,17 +881,10 @@ function App() {
                 </div>
                 <div className="flex justify-between items-center">
                   <div className="flex flex-col">
-                    <span className="text-[10px] text-green-400 font-bold">HQ</span>
-                    <span className="text-[8px] text-gray-500 tracking-tight">Higher quality</span>
+                    <span className="text-[10px] text-green-400 font-bold">HQ STREAM</span>
+                    <span className="text-[8px] text-gray-500 tracking-tight">320kbps · 24/7 Live</span>
                   </div>
                   <span className="text-[10px] text-gray-300 font-mono">140 MB/h</span>
-                </div>
-                <div className="flex justify-between items-center mt-1">
-                  <div className="flex flex-col">
-                    <span className="text-[10px] text-yellow-400 font-bold">ECO</span>
-                    <span className="text-[8px] text-gray-500 tracking-tight">Lower quality</span>
-                  </div>
-                  <span className="text-[10px] text-gray-300 font-mono">84 MB/h</span>
                 </div>
               </div>
             </div>
