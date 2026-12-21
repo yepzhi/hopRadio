@@ -1,5 +1,10 @@
 // Serverless Mathematical UTC Sync RadioEngine for hopRadio (Zero Hugging Face, 24/7 Always-On)
-// Every listener hears the exact same second of the exact same track computed from Date.now().
+// Hardened against iOS/Android background stops:
+//  - Skips WebAudio createMediaElementSource on mobile so OS media pipeline never suspends on lock screen
+//  - Reuses a single <audio> element across tracks + prefetches next track 15s before end
+//  - Recovers automatically on stalled, unexpected pause, and visibilitychange
+
+const IS_MOBILE = typeof navigator !== 'undefined' && /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
 
 export const radio = new class RadioEngine {
     constructor() {
@@ -8,6 +13,8 @@ export const radio = new class RadioEngine {
         this.totalDuration = 0;
 
         this.audio = null;
+        this.prefetchAudio = null;
+        this.prefetchedFile = null;
         this.isPlaying = false;
         this.shouldBePlaying = false;
         this.volume = 0.7;
@@ -16,7 +23,7 @@ export const radio = new class RadioEngine {
         this.currentTrack = null;
         this.nextTrack = null;
 
-        // Offline mode support (kept 100% compatible with App.jsx)
+        // Offline mode support
         this.isOffline = false;
         this.offlinePlaylist = [];
         this.offlineIndex = 0;
@@ -31,7 +38,7 @@ export const radio = new class RadioEngine {
         this.onNetworkStats = null;
         this.onAudioOutputChange = null;
 
-        // Web Audio Analyser for canvas visualizer
+        // Web Audio Analyser (Desktop only — never hijacks iOS/Android background audio)
         this.context = null;
         this.analyser = null;
         this.sourceNode = null;
@@ -41,6 +48,7 @@ export const radio = new class RadioEngine {
         this._initialized = false;
         this._metaInterval = null;
         this._statsInterval = null;
+        this._stallTimer = null;
         this.sessionTotalBytes = 0;
     }
 
@@ -49,7 +57,7 @@ export const radio = new class RadioEngine {
         this._initialized = true;
 
         try {
-            const res = await fetch(`${this.basePath}playlist.json?v=3`);
+            const res = await fetch(`${this.basePath}playlist.json?v=4`);
             if (res.ok) {
                 const data = await res.json();
                 this.playlist = Array.isArray(data.tracks) ? data.tracks : [];
@@ -60,9 +68,9 @@ export const radio = new class RadioEngine {
         }
 
         this._ensureAudioElement();
+        this._bindGlobalRecovery();
         this._syncMetadataOnly();
 
-        // Keep track title/next-track synced even before Play is pressed
         this._metaInterval = setInterval(() => {
             if (!this.isOffline) this._syncMetadataOnly();
         }, 3000);
@@ -70,23 +78,76 @@ export const radio = new class RadioEngine {
         if (this.onQualityChange) this.onQualityChange(this.currentQuality);
     }
 
+    _bindGlobalRecovery() {
+        if (typeof document !== 'undefined') {
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState === 'visible' && this.shouldBePlaying && this.audio) {
+                    if (this.audio.paused || this.audio.ended) {
+                        if (this.isOffline) this.audio.play().catch(() => {});
+                        else this._loadLivePosition(true);
+                    }
+                }
+            });
+        }
+        if (typeof window !== 'undefined') {
+            window.addEventListener('online', () => {
+                if (this.shouldBePlaying && !this.isOffline) {
+                    this._loadLivePosition(true);
+                }
+            });
+        }
+        if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+            try {
+                navigator.mediaSession.setActionHandler('play', () => this.play());
+                navigator.mediaSession.setActionHandler('pause', () => this.pause());
+            } catch {}
+        }
+    }
+
     _ensureAudioElement() {
         if (this.audio) return;
         const audio = new Audio();
         audio.crossOrigin = 'anonymous';
         audio.preload = 'auto';
+        audio.setAttribute('playsinline', '');
         audio.volume = this.volume;
 
         audio.addEventListener('waiting', () => {
             if (this.shouldBePlaying && this.onBufferingChange) this.onBufferingChange(true);
         });
+        audio.addEventListener('stalled', () => {
+            if (!this.shouldBePlaying) return;
+            clearTimeout(this._stallTimer);
+            this._stallTimer = setTimeout(() => {
+                if (this.shouldBePlaying && (this.audio.readyState < 3 || this.audio.paused)) {
+                    if (this.isOffline) this.audio.play().catch(() => {});
+                    else this._loadLivePosition(true);
+                }
+            }, 4000);
+        });
         audio.addEventListener('playing', () => {
+            clearTimeout(this._stallTimer);
             this.isPlaying = true;
             if (this.onBufferingChange) this.onBufferingChange(false);
             if (this.onPlay) this.onPlay();
         });
+        audio.addEventListener('timeupdate', () => {
+            if (!this.shouldBePlaying || this.isOffline || !this.nextTrack) return;
+            if (Number.isFinite(audio.duration) && audio.duration - audio.currentTime <= 15) {
+                this._prefetchNext(this.nextTrack.file);
+            }
+        });
         audio.addEventListener('pause', () => {
-            if (!this.shouldBePlaying) this.isPlaying = false;
+            if (!this.shouldBePlaying) {
+                this.isPlaying = false;
+            } else if (!audio.ended && !audio.error) {
+                // Unexpected OS/network pause — try to resume
+                setTimeout(() => {
+                    if (this.shouldBePlaying && audio.paused && !audio.ended) {
+                        audio.play().catch(() => {});
+                    }
+                }, 400);
+            }
         });
         audio.addEventListener('ended', () => {
             if (!this.shouldBePlaying) return;
@@ -98,7 +159,6 @@ export const radio = new class RadioEngine {
         });
         audio.addEventListener('error', () => {
             if (!this.shouldBePlaying) return;
-            console.warn('RadioEngine: audio error, advancing/resyncing in 1.5s');
             setTimeout(() => {
                 if (this.shouldBePlaying) {
                     if (this.isOffline) this.playNextOffline();
@@ -110,8 +170,21 @@ export const radio = new class RadioEngine {
         this.audio = audio;
     }
 
+    _prefetchNext(file) {
+        if (!file || this.prefetchedFile === file) return;
+        this.prefetchedFile = file;
+        if (!this.prefetchAudio) {
+            this.prefetchAudio = new Audio();
+            this.prefetchAudio.crossOrigin = 'anonymous';
+            this.prefetchAudio.preload = 'auto';
+        }
+        this.prefetchAudio.src = this._trackUrl(file);
+        this.prefetchAudio.load();
+    }
+
     _initAudioGraph() {
-        if (this.context || !this.audio) return;
+        // NEVER route <audio> through AudioContext on mobile — iOS/Android suspend AudioContext on lock screen
+        if (IS_MOBILE || this.context || !this.audio) return;
         try {
             const AudioCtx = window.AudioContext || window.webkitAudioContext;
             if (!AudioCtx) return;
@@ -129,6 +202,7 @@ export const radio = new class RadioEngine {
     }
 
     resumeContext() {
+        if (IS_MOBILE) return;
         if (!this.context) this._initAudioGraph();
         if (this.context && this.context.state === 'suspended') {
             this.context.resume().catch(() => {});
@@ -205,9 +279,7 @@ export const radio = new class RadioEngine {
                 }
             } catch {}
             if (autoPlay && this.shouldBePlaying) {
-                this.audio.play().catch((err) => {
-                    console.warn('RadioEngine: play() blocked or failed:', err.message);
-                });
+                this.audio.play().catch(() => {});
             }
         };
 
@@ -234,6 +306,7 @@ export const radio = new class RadioEngine {
     pause() {
         this.shouldBePlaying = false;
         this.isPlaying = false;
+        clearTimeout(this._stallTimer);
         if (this.audio) this.audio.pause();
         if (this.onBufferingChange) this.onBufferingChange(false);
         this._stopStatsTicker();
@@ -271,16 +344,28 @@ export const radio = new class RadioEngine {
     }
 
     getAudioData() {
-        if (!this.analyser || !this.dataArray) return null;
-        this.analyser.getByteFrequencyData(this.dataArray);
-        return this.dataArray;
+        if (this.analyser && this.dataArray) {
+            this.analyser.getByteFrequencyData(this.dataArray);
+            return this.dataArray;
+        }
+        // Smooth organic fallback for mobile visualizer when playing (without touching AudioContext)
+        if (this.isPlaying) {
+            if (!this._mobileBins) this._mobileBins = new Uint8Array(64);
+            const t = Date.now() * 0.004;
+            for (let i = 0; i < 64; i++) {
+                const wave = Math.sin(t + i * 0.35) * 0.5 + Math.cos(t * 1.3 - i * 0.18) * 0.5;
+                this._mobileBins[i] = Math.max(18, Math.min(220, Math.floor((wave * 0.5 + 0.5) * 165 * (1 - i / 95))));
+            }
+            return this._mobileBins;
+        }
+        return null;
     }
 
     _startStatsTicker() {
         this._stopStatsTicker();
         this._statsInterval = setInterval(() => {
             if (!this.isPlaying) return;
-            this.sessionTotalBytes += 24000; // ~192 kbps approx estimate
+            this.sessionTotalBytes += 24000;
             if (this.onNetworkStats) {
                 this.onNetworkStats({
                     bitrate: this.currentQuality === '192' ? 192 : 320,
