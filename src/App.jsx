@@ -793,17 +793,17 @@ function App() {
         <div className="text-center min-h-[60px] flex flex-col items-center justify-center z-10">
 
           {!isPlaying && !isBuffering && (
-            <div className="text-sm uppercase tracking-[2px] mb-2 font-medium text-gray-500">
+            <div className="text-xs uppercase tracking-[2px] mb-1.5 font-medium text-gray-500">
               {isOfflineMode ? 'OFFLINE READY' : 'CLICK TO START'}
             </div>
           )}
 
 
           <div className={`transition-all duration-500 ${isPlaying ? 'opacity-100 transform translate-y-0' : 'opacity-0 transform translate-y-2'}`}>
-            <h2 className="text-2xl font-bold text-white mb-1 drop-shadow-md">
+            <h2 className="text-base md:text-lg font-bold text-white mb-0.5 drop-shadow-md max-w-[260px] md:max-w-[340px] mx-auto leading-snug">
               {track ? track.title : 'hopRadio Live'}
             </h2>
-            <p className="text-gray-400 font-light text-lg mb-1">
+            <p className="text-gray-400 font-light text-xs md:text-sm mb-1">
               {track ? track.artist : 'HQ Audio Stream'}
             </p>
             {/* Next Playing - Centered (v3.0.4 Fix) */}
