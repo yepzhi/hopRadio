@@ -1,7 +1,8 @@
 // Serverless Mathematical UTC Sync RadioEngine for hopRadio (Zero Hugging Face, 24/7 Always-On)
 // Hardened for iOS Safari / Android lock-screen background playback & zero audio overlap:
 //  - Strictly ONE single <audio> element on mobile (iOS blocks 2nd <audio>.play() in background & ignores .volume)
-//  - Prefetches next track into browser HTTP cache on mobile without creating a 2nd <audio> element
+//  - Prefetches next track into SW range-request cache on mobile without creating a 2nd <audio> element
+//  - True dual-deck A/B crossfade via WebAudio GainNodes on desktop (zero src reload)
 //  - Synchronously calls .play() on the same <audio> element inside `ended` so iOS AVAudioSession never drops
 //  - Guards against duration-rounding loops on `ended` and cancels any crossfade/prefetch audio on pause/reload
 
@@ -47,12 +48,15 @@ export const radio = new class RadioEngine {
         this.analyser = null;
         this.sourceNode = null;
         this.dataArray = null;
+        this._deckNodes = new WeakMap();
         this.currentOutputDevice = null;
 
         this._initialized = false;
         this._metaInterval = null;
         this._statsInterval = null;
         this._stallTimer = null;
+        this._prefetchTimer = null;
+        this._prefetchAbort = null;
         this._crossfading = false;
         this._crossfadeTimer = null;
         this._loadToken = 0;
@@ -139,8 +143,7 @@ export const radio = new class RadioEngine {
         }
     }
 
-    _ensureAudioElement() {
-        if (this.audio) return;
+    _createAudioElement() {
         const audio = new Audio();
         audio.crossOrigin = 'anonymous';
         audio.preload = 'auto';
@@ -154,13 +157,19 @@ export const radio = new class RadioEngine {
         });
         audio.addEventListener('stalled', () => {
             if (audio !== this.audio || !this.shouldBePlaying) return;
+            const stalledTime = audio.currentTime;
             clearTimeout(this._stallTimer);
             this._stallTimer = setTimeout(() => {
-                if (audio === this.audio && this.shouldBePlaying && (this.audio.readyState < 3 || this.audio.paused)) {
+                if (
+                    audio === this.audio &&
+                    this.shouldBePlaying &&
+                    this.audio.readyState < 3 &&
+                    (this.audio.paused || Math.abs(this.audio.currentTime - stalledTime) < 0.05)
+                ) {
                     if (this.isOffline) this.audio.play().catch(() => {});
                     else this._loadLivePosition(true);
                 }
-            }, 4500);
+            }, 2500);
         });
         audio.addEventListener('playing', () => {
             if (audio !== this.audio) return;
@@ -176,7 +185,7 @@ export const radio = new class RadioEngine {
             if (audio !== this.audio || !this.shouldBePlaying || this.isOffline || !this.nextTrack) return;
             if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
             const remaining = audio.duration - audio.currentTime;
-            if (remaining <= 15) {
+            if (remaining <= 20) {
                 this._prefetchNext(this.nextTrack.file);
             }
             // Crossfade ONLY on desktop — on iOS/Android, a 2nd <audio> element cannot play in lock-screen
@@ -225,7 +234,26 @@ export const radio = new class RadioEngine {
             }, 1500);
         });
 
-        this.audio = audio;
+        return audio;
+    }
+
+    _ensureAudioElement() {
+        if (this.audio) return;
+        this.audio = this._createAudioElement();
+    }
+
+    _schedulePrefetch(track, initialOffset = 0) {
+        clearTimeout(this._prefetchTimer);
+        this._prefetchTimer = null;
+        if (this.isOffline || !track || !this.nextTrack) return;
+        const delayMs = Math.max(1000, (Number(track.duration || 180) - initialOffset - 22) * 1000);
+        const nextFile = this.nextTrack.file;
+        this._prefetchTimer = setTimeout(() => {
+            this._prefetchTimer = null;
+            if (this.shouldBePlaying && !this.isOffline && this.nextTrack && this.nextTrack.file === nextFile) {
+                this._prefetchNext(nextFile);
+            }
+        }, delayMs);
     }
 
     _prefetchNext(file) {
@@ -233,24 +261,36 @@ export const radio = new class RadioEngine {
         this.prefetchedFile = file;
         const url = this._trackUrl(file);
         if (IS_MOBILE) {
-            // Warm HTTP cache without creating a 2nd <audio> element on mobile
-            fetch(url, { mode: 'cors', credentials: 'omit' }).catch(() => {});
+            // Warm SW range-request cache (hopradio-track-buffer) & CDN edge without creating a 2nd <audio>
+            if (this._prefetchAbort) {
+                try { this._prefetchAbort.abort(); } catch {}
+            }
+            const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+            this._prefetchAbort = ctrl;
+            fetch(url, { mode: 'cors', credentials: 'omit', signal: ctrl?.signal })
+                .then((r) => (r.ok ? r.arrayBuffer() : null))
+                .catch(() => {});
             return;
         }
         if (!this.prefetchAudio) {
-            this.prefetchAudio = new Audio();
-            this.prefetchAudio.crossOrigin = 'anonymous';
-            this.prefetchAudio.preload = 'auto';
-            this.prefetchAudio.setAttribute('playsinline', '');
+            this.prefetchAudio = this._createAudioElement();
         }
+        this._ensureDeckConnected(this.prefetchAudio);
+        this._setDeckVolume(this.prefetchAudio, 0);
         this.prefetchAudio.src = url;
         this.prefetchAudio.load();
     }
 
     _triggerCrossfade() {
         if (IS_MOBILE || this._crossfading || !this.nextTrack || !this.audio) return;
+        if (!this.prefetchAudio) {
+            this.prefetchAudio = this._createAudioElement();
+        }
         const incoming = this.prefetchAudio;
         if (!incoming || !incoming.src || incoming.readyState < 2) return;
+
+        this._ensureDeckConnected(this.audio);
+        this._ensureDeckConnected(incoming);
 
         this._crossfading = true;
         const outgoing = this.audio;
@@ -260,7 +300,7 @@ export const radio = new class RadioEngine {
 
         try {
             incoming.currentTime = 0;
-            incoming.volume = 0.01;
+            this._setDeckVolume(incoming, 0.01);
             const playPromise = incoming.play();
             if (playPromise && typeof playPromise.catch === 'function') {
                 playPromise.catch(() => { this._cancelCrossfade(); });
@@ -282,34 +322,31 @@ export const radio = new class RadioEngine {
             step++;
             const ratio = Math.min(1, step / steps);
             try {
-                incoming.volume = Math.min(1, Math.max(0, targetVol * ratio));
-                outgoing.volume = Math.min(1, Math.max(0, targetVol * (1 - ratio)));
+                this._setDeckVolume(incoming, Math.min(1, Math.max(0, targetVol * ratio)));
+                this._setDeckVolume(outgoing, Math.min(1, Math.max(0, targetVol * (1 - ratio))));
             } catch {}
             if (step >= steps) {
                 clearInterval(this._crossfadeTimer);
                 this._crossfadeTimer = null;
-                try { outgoing.pause(); outgoing.volume = targetVol; } catch {}
-
-                // Always keep the single primary `outgoing` element active on desktop too so WebAudio stays bound
-                const posSec = incoming.currentTime || 0;
-                const token = ++this._loadToken;
-                outgoing.onloadedmetadata = () => {
+                try {
+                    outgoing.pause();
+                    outgoing.currentTime = 0;
                     outgoing.onloadedmetadata = null;
-                    if (token !== this._loadToken || !this.shouldBePlaying) {
-                        try { incoming.pause(); } catch {}
-                        return;
-                    }
-                    try { outgoing.currentTime = posSec; } catch {}
-                    outgoing.play().catch(() => {});
-                    try { incoming.pause(); incoming.currentTime = 0; } catch {}
-                };
-                outgoing.src = incoming.src;
-                outgoing.load();
+                } catch {}
+
+                // Swap A/B decks cleanly — zero src reload, both stay bound to WebAudio analyser
+                const posSec = incoming.currentTime || 0;
+                this.audio = incoming;
+                this.prefetchAudio = outgoing;
+                this._setDeckVolume(this.audio, targetVol);
+                this._setDeckVolume(this.prefetchAudio, 0);
 
                 this.prefetchedFile = null;
                 this.currentTrackIndex = nextIdx;
                 this.currentTrack = nextTrackObj;
                 this.nextTrack = this.playlist[(nextIdx + 1) % this.playlist.length];
+                this._schedulePrefetch(nextTrackObj, posSec);
+
                 const startedAt = Math.floor(Date.now() / 1000 - posSec);
                 if (this.onTrackChange) {
                     this.onTrackChange({
@@ -343,6 +380,10 @@ export const radio = new class RadioEngine {
             nextIdx = (this.currentTrackIndex + 1) % this.playlist.length;
             liveOffset = 0;
         }
+        // Avoid redundant Range seek when natural track end is already within 3s of live UTC start
+        if (liveOffset < 3.0) {
+            liveOffset = 0;
+        }
         this._playTrackAt(nextIdx, liveOffset, true);
     }
 
@@ -367,13 +408,42 @@ export const radio = new class RadioEngine {
         let step = 0;
         const timer = setInterval(() => {
             step++;
-            try { this.audio.volume = Math.max(0, startVol * (1 - step / steps)); } catch {}
+            try { this._setDeckVolume(this.audio, Math.max(0, startVol * (1 - step / steps))); } catch {}
             if (step >= steps) {
                 clearInterval(timer);
                 this.pause();
-                try { this.audio.volume = startVol; } catch {}
+                try { this._setDeckVolume(this.audio, startVol); } catch {}
             }
         }, Math.max(50, Math.floor(durationMs / steps)));
+    }
+
+    _ensureDeckConnected(audio) {
+        if (IS_MOBILE || !audio || !this.context || !this.analyser) return;
+        if (this._deckNodes.has(audio)) return;
+        try {
+            const source = this.context.createMediaElementSource(audio);
+            const gain = this.context.createGain();
+            gain.gain.value = audio === this.audio ? this.volume : 0;
+            audio.volume = 1;
+            source.connect(gain);
+            gain.connect(this.analyser);
+            this._deckNodes.set(audio, { source, gain });
+            if (audio === this.audio) this.sourceNode = source;
+        } catch (err) {
+            console.warn('RadioEngine: deck connect skipped:', err.message);
+        }
+    }
+
+    _setDeckVolume(audio, vol) {
+        if (!audio) return;
+        const v = Math.min(1, Math.max(0, Number(vol)));
+        const node = this._deckNodes.get(audio);
+        if (node && node.gain) {
+            node.gain.gain.value = v;
+            try { audio.volume = 1; } catch {}
+        } else {
+            try { audio.volume = v; } catch {}
+        }
     }
 
     _initAudioGraph() {
@@ -387,9 +457,9 @@ export const radio = new class RadioEngine {
             this.analyser.fftSize = 256;
             this.analyser.smoothingTimeConstant = 0.82;
             this.dataArray = new Uint8Array(this.analyser.frequencyBinCount);
-            this.sourceNode = this.context.createMediaElementSource(this.audio);
-            this.sourceNode.connect(this.analyser);
             this.analyser.connect(this.context.destination);
+            this._ensureDeckConnected(this.audio);
+            if (this.prefetchAudio) this._ensureDeckConnected(this.prefetchAudio);
         } catch (err) {
             console.warn('RadioEngine: WebAudio visualizer init skipped:', err.message);
         }
@@ -477,6 +547,8 @@ export const radio = new class RadioEngine {
     _playTrackAt(index, initialOffset = 0, autoPlay = true) {
         if (!this.playlist.length || !this.audio) return;
         this._cancelCrossfade();
+        clearTimeout(this._prefetchTimer);
+        this._prefetchTimer = null;
 
         const track = this.playlist[index];
         const nextTrack = this.playlist[(index + 1) % this.playlist.length];
@@ -484,6 +556,7 @@ export const radio = new class RadioEngine {
         this.currentTrack = track;
         this.nextTrack = nextTrack;
         this.prefetchedFile = null;
+        this._setDeckVolume(this.audio, this.volume);
 
         const startedAt = Math.floor(Date.now() / 1000 - initialOffset);
         if (this.onTrackChange) {
@@ -503,25 +576,27 @@ export const radio = new class RadioEngine {
         const targetUrl = this._trackUrl(track.file);
         const token = ++this._loadToken;
 
-        this.audio.onloadedmetadata = () => {
-            this.audio.onloadedmetadata = null;
-            if (token !== this._loadToken) return;
-            let seekTarget = initialOffset;
-            if (initialOffset > 1.0) {
+        if (initialOffset > 1.5) {
+            this.audio.onloadedmetadata = () => {
+                this.audio.onloadedmetadata = null;
+                if (token !== this._loadToken) return;
+                let seekTarget = initialOffset;
                 const fresh = this.getLivePosition();
                 if (fresh && fresh.track.file === track.file) {
                     seekTarget = fresh.offset + 0.15;
                 }
-            }
-            try {
-                if (seekTarget > 1.0 && Number.isFinite(this.audio.duration) && seekTarget < this.audio.duration - 1) {
-                    this.audio.currentTime = seekTarget;
+                try {
+                    if (seekTarget > 1.5 && Number.isFinite(this.audio.duration) && seekTarget < this.audio.duration - 1) {
+                        this.audio.currentTime = seekTarget;
+                    }
+                } catch {}
+                if (autoPlay && this.shouldBePlaying && this.audio.paused) {
+                    this.audio.play().catch(() => {});
                 }
-            } catch {}
-            if (autoPlay && this.shouldBePlaying && this.audio.paused) {
-                this.audio.play().catch(() => {});
-            }
-        };
+            };
+        } else {
+            this.audio.onloadedmetadata = null;
+        }
 
         this.audio.src = targetUrl;
         this.audio.load();
@@ -529,6 +604,7 @@ export const radio = new class RadioEngine {
         if (autoPlay && this.shouldBePlaying) {
             this.audio.play().catch(() => {});
         }
+        this._schedulePrefetch(track, initialOffset);
     }
 
     _loadLivePosition(autoPlay = true) {
@@ -558,6 +634,12 @@ export const radio = new class RadioEngine {
         this.isPlaying = false;
         this._loadToken++;
         clearTimeout(this._stallTimer);
+        clearTimeout(this._prefetchTimer);
+        this._prefetchTimer = null;
+        if (this._prefetchAbort) {
+            try { this._prefetchAbort.abort(); } catch {}
+            this._prefetchAbort = null;
+        }
         this._cancelCrossfade();
         if (this.audio) {
             this.audio.onloadedmetadata = null;
@@ -581,7 +663,7 @@ export const radio = new class RadioEngine {
 
     setVolume(val) {
         this.volume = Math.min(1, Math.max(0, Number(val)));
-        if (this.audio) this.audio.volume = this.volume;
+        this._setDeckVolume(this.audio, this.volume);
     }
 
     setQuality(q) {
@@ -595,6 +677,9 @@ export const radio = new class RadioEngine {
             const dev = await navigator.mediaDevices.selectAudioOutput();
             if (this.audio && typeof this.audio.setSinkId === 'function') {
                 await this.audio.setSinkId(dev.deviceId);
+                if (this.prefetchAudio && typeof this.prefetchAudio.setSinkId === 'function') {
+                    await this.prefetchAudio.setSinkId(dev.deviceId).catch(() => {});
+                }
                 this.currentOutputDevice = dev;
                 if (this.onAudioOutputChange) this.onAudioOutputChange(dev);
             }

@@ -9,6 +9,25 @@ export default defineConfig({
     VitePWA({
       registerType: 'autoUpdate',
       includeAssets: ['logo.svg', 'tracks/*.mp3'],
+      workbox: {
+        clientsClaim: true,
+        skipWaiting: true,
+        runtimeCaching: [
+          {
+            urlPattern: /\/tracks\/.*\.mp3(\?.*)?$/i,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'hopradio-track-buffer',
+              cacheableResponse: { statuses: [200] },
+              rangeRequests: true,
+              expiration: {
+                maxEntries: 4,
+                maxAgeSeconds: 60 * 60 * 24
+              }
+            }
+          }
+        ]
+      },
       manifest: {
         name: 'hopRadio',
         short_name: 'hopRadio',
