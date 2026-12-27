@@ -8,7 +8,7 @@ export default defineConfig({
     react(),
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['logo.svg', 'tracks/*.mp3'],
+      includeAssets: ['logo.svg'],
       workbox: {
         clientsClaim: true,
         skipWaiting: true,
