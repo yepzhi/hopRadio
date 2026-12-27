@@ -268,7 +268,14 @@ export const radio = new class RadioEngine {
             const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
             this._prefetchAbort = ctrl;
             fetch(url, { mode: 'cors', credentials: 'omit', signal: ctrl?.signal })
-                .then((r) => (r.ok ? r.arrayBuffer() : null))
+                .then(async (r) => {
+                    if (!r.ok || !r.body) return;
+                    const reader = r.body.getReader();
+                    while (true) {
+                        const { done } = await reader.read();
+                        if (done) break;
+                    }
+                })
                 .catch(() => {});
             return;
         }

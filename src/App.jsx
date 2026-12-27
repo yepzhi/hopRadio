@@ -89,11 +89,6 @@ function App() {
   const [netStats, setNetStats] = useState({ speed: 0, total: 0 }); // v2.6.4
   const [isReady, setIsReady] = useState(false); // Radio ready state
 
-  // Server Sleep & 15s Countdown State (v3.2.7)
-  const [isServerSleeping, setIsServerSleeping] = useState(false);
-  const [sleepCountdown, setSleepCountdown] = useState(15);
-  const [sleepBannerDismissed, setSleepBannerDismissed] = useState(false);
-
   // Offline Mode State
   const [offlineProgress, setOfflineProgress] = useState(0); // 0-100
   const [isDownloading, setIsDownloading] = useState(false);
@@ -101,65 +96,38 @@ function App() {
   const [hasOfflineData, setHasOfflineData] = useState(false);
   const [nextTrack, setNextTrack] = useState(null); // "Playing next" indicator
   const [showInfo, setShowInfo] = useState(false); // Info Modal State
+  const offlineUrlsRef = useRef([]);
 
-
-  // PWA State removed
+  const revokeOfflineUrls = () => {
+    for (const u of offlineUrlsRef.current) {
+      try { URL.revokeObjectURL(u); } catch {}
+    }
+    offlineUrlsRef.current = [];
+  };
 
   // Visualizer Ref
   const canvasRef = useRef(null);
   const animationRef = useRef(null);
   const particles = useRef([]);
+  const isPlayingRef = useRef(isPlaying);
+  const isBufferingRef = useRef(isBuffering);
+  useEffect(() => { isPlayingRef.current = isPlaying; }, [isPlaying]);
+  useEffect(() => { isBufferingRef.current = isBuffering; }, [isBuffering]);
 
   // Listeners Count State
-  const [listeners, setListeners] = useState(0);
-
-  // Detect server sleep during audio buffering / startup
-  useEffect(() => {
-    let timer;
-    if (isBuffering && !isPlaying && !isOfflineMode && !sleepBannerDismissed) {
-      timer = setTimeout(() => {
-        setIsServerSleeping(true);
-      }, 5000);
-    } else if (isPlaying || !isBuffering) {
-      setIsServerSleeping(false);
-    }
-    return () => clearTimeout(timer);
-  }, [isBuffering, isOfflineMode, isPlaying, sleepBannerDismissed]);
-
-  // 15 sec countdown timer tick
-  useEffect(() => {
-    let interval;
-    if (isServerSleeping) {
-      setSleepCountdown(15);
-      interval = setInterval(() => {
-        setSleepCountdown((prev) => {
-          if (prev <= 1) {
-            clearInterval(interval);
-            return 0;
-          }
-          return prev - 1;
-        });
-      }, 1000);
-    } else {
-      setSleepCountdown(15);
-    }
-    return () => clearInterval(interval);
-  }, [isServerSleeping]);
-
-  // Serverless 24/7 mode — no Hugging Face polling or server sleeping banners needed
-  useEffect(() => {
-    setIsServerSleeping(false);
-    setListeners(1);
-  }, []);
+  const [listeners] = useState(1);
 
   // Check for existing offline data on load
   useEffect(() => {
-    caches.open('hopradio-v1').then(async (cache) => {
-      const keys = await cache.keys();
-      if (keys.length > 5) { // Arbitrary check for "enough" songs
-        setHasOfflineData(true);
-      }
-    });
+    if ('caches' in window) {
+      caches.open('hopradio-v1').then(async (cache) => {
+        const keys = await cache.keys();
+        if (keys.length > 5) {
+          setHasOfflineData(true);
+        }
+      }).catch(() => {});
+    }
+    return () => revokeOfflineUrls();
   }, []);
 
   // Offline Download Logic
@@ -170,7 +138,7 @@ function App() {
 
     try {
       // 1. Get List directly from static playlist.json (select ~1 full hour >= 3600s)
-      const res = await fetch(`${import.meta.env.BASE_URL}playlist.json?v=4`);
+      const res = await fetch(`${import.meta.env.BASE_URL}playlist.json?v=5`);
       if (!res.ok) throw new Error('Failed to fetch playlist');
       const data = await res.json();
       const allTracks = data.tracks || [];
@@ -247,28 +215,17 @@ function App() {
       const metadata = JSON.parse(metaStr);
 
       const cache = await caches.open('hopradio-v1');
+      revokeOfflineUrls();
       const playlist = [];
-
-      // Helper: Convert blob to data URL (bypass GitHub Pages CSP blocking blob:)
-      const blobToDataUrl = (blob) => {
-        return new Promise((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onloadend = () => resolve(reader.result);
-          reader.onerror = reject;
-          reader.readAsDataURL(blob);
-        });
-      };
 
       for (const item of metadata) {
         const response = await cache.match(item.download_url);
         if (response) {
           const blob = await response.blob();
           if (blob.size > 100000) {
-            const dataUrl = await blobToDataUrl(blob);
-            playlist.push({
-              ...item,
-              blobUrl: dataUrl // Now a data URL, not blob URL
-            });
+            const url = URL.createObjectURL(blob);
+            offlineUrlsRef.current.push(url);
+            playlist.push({ ...item, blobUrl: url });
           } else {
             console.warn("Skipping invalid offline track:", item.title, "Size:", blob.size);
           }
@@ -284,6 +241,7 @@ function App() {
     } else {
       // Switch TO Live
       radio.switchToLive();
+      revokeOfflineUrls();
       setIsOfflineMode(false);
       setIsLive(true);
     }
@@ -334,9 +292,9 @@ function App() {
       setQuality(q);
     };
 
+    let failsafeTimer;
     const initRadio = async () => {
-      // Failsafe: Force entry after 5 seconds no matter what
-      const failsafeTimer = setTimeout(() => {
+      failsafeTimer = setTimeout(() => {
         console.warn("RadioEngine init timed out, forcing start");
         setIsReady(true);
       }, 5000);
@@ -352,12 +310,10 @@ function App() {
     };
     initRadio();
 
-    // Hook radio events
     radio.onTrackChange = (newTrack) => {
       setTrack(newTrack);
     };
 
-    // Buffering Events
     radio.onLoadStart = () => {
       setIsBuffering(true);
       setIsLive(false);
@@ -367,24 +323,26 @@ function App() {
       setIsPlaying(true);
       setIsBuffering(false);
       setIsLive(true);
-      setIsServerSleeping(false);
     };
 
-    // Watchdog Buffering Hook
     radio.onBufferingChange = (state) => {
       setIsBuffering(state);
     };
 
-    // Quality Sync Hook (moved above initRadio - v3.2.3)
-
-    // Next Track Update (for "Playing next" indicator)
     radio.onNextTrackUpdate = (next) => {
       setNextTrack(next);
     };
 
-    // Initialize Particles Logic
+    return () => {
+      clearTimeout(failsafeTimer);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
+  useEffect(() => {
     const initParticles = (width, height) => {
-      const count = 60;
+      const count = 48;
       const newParticles = [];
       for (let i = 0; i < count; i++) {
         newParticles.push({
@@ -393,111 +351,95 @@ function App() {
           baseRadius: Math.random() * 2 + 0.5,
           speedX: (Math.random() - 0.5) * 0.5,
           speedY: (Math.random() - 0.5) * 0.5,
-          phase: Math.random() * Math.PI * 2
         });
       }
       particles.current = newParticles;
     };
 
-
-    // Audio Visualizer Animation Loop
     const renderVisualizer = () => {
-      if (!canvasRef.current) return;
+      if (!isPlaying || document.hidden || !canvasRef.current) {
+        animationRef.current = null;
+        return;
+      }
       const canvas = canvasRef.current;
       const ctx = canvas.getContext('2d');
       const width = canvas.width;
       const height = canvas.height;
+      const pts = particles.current;
+      if (pts.length === 0) initParticles(width, height);
 
-      // Init particles on first run or resize
-      if (particles.current.length === 0) {
-        initParticles(width, height);
-      }
-
-      // Get Data
       const data = radio.getAudioData();
-
-      // Calculate Bass Energy (reaction factor)
       let bassEnergy = 0;
       if (data) {
-        // Sum first 10 bins (low freq)
         for (let i = 0; i < 10; i++) bassEnergy += data[i];
-        bassEnergy /= 10; // Average 0-255
-        bassEnergy /= 255; // Normalize 0-1
+        bassEnergy = (bassEnergy / 10) / 255;
       }
 
-      // Idle movement if no audio
-      const reaction = isPlaying && !isBuffering ? bassEnergy : 0.05;
+      const reaction = isPlayingRef.current && !isBufferingRef.current ? bassEnergy : 0.05;
+      const boost = reaction * 3;
 
       ctx.clearRect(0, 0, width, height);
-
-      // Draw Particles
-      particles.current.forEach(p => {
-        // Update Position
+      ctx.fillStyle = `rgba(255, 215, 0, ${0.3 + reaction * 0.7})`;
+      for (let i = 0; i < pts.length; i++) {
+        const p = pts[i];
         p.x += p.speedX;
         p.y += p.speedY;
-
-        // Wrap around
         if (p.x < 0) p.x = width;
         if (p.x > width) p.x = 0;
         if (p.y < 0) p.y = height;
         if (p.y > height) p.y = 0;
 
-        // React to Audio
-        // Size pulses with bass
-        const boost = reaction * 3;
-        const radius = p.baseRadius + boost;
-
-        // Color based on intensity
-        // Idle: White/Gold faint. Active: Red/Gold bright.
-        const alpha = 0.3 + reaction * 0.7;
-
         ctx.beginPath();
-        ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
-        ctx.fillStyle = `rgba(255, 215, 0, ${alpha})`; // Gold stars
-        ctx.shadowBlur = reaction * 10;
-        ctx.shadowColor = '#ef4444'; // Red glow
+        ctx.arc(p.x, p.y, p.baseRadius + boost, 0, Math.PI * 2);
         ctx.fill();
+      }
 
-        // Draw connections for "Antigravity" web effect
-        // Only connect nearby particles if loud enough
-        if (reaction > 0.2) {
-          particles.current.forEach(p2 => {
+      if (reaction > 0.2) {
+        ctx.strokeStyle = `rgba(239, 68, 68, ${0.1 + reaction * 0.2})`;
+        ctx.lineWidth = 0.5;
+        ctx.beginPath();
+        for (let i = 0; i < pts.length; i++) {
+          const p = pts[i];
+          for (let j = i + 1; j < pts.length; j++) {
+            const p2 = pts[j];
             const dx = p.x - p2.x;
             const dy = p.y - p2.y;
-            const dist = Math.sqrt(dx * dx + dy * dy);
-            if (dist < 50) {
-              ctx.beginPath();
+            if (dx * dx + dy * dy < 2500) {
               ctx.moveTo(p.x, p.y);
               ctx.lineTo(p2.x, p2.y);
-              ctx.strokeStyle = `rgba(239, 68, 68, ${0.1 + reaction * 0.2})`; // faint red lines
-              ctx.lineWidth = 0.5;
-              ctx.stroke();
             }
-          });
+          }
         }
-      });
+        ctx.stroke();
+      }
 
       animationRef.current = requestAnimationFrame(renderVisualizer);
     };
 
-    renderVisualizer();
+    const onVis = () => {
+      if (isPlaying && !document.hidden && !animationRef.current) {
+        animationRef.current = requestAnimationFrame(renderVisualizer);
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    if (isPlaying && !document.hidden) {
+      animationRef.current = requestAnimationFrame(renderVisualizer);
+    }
 
     return () => {
-      window.removeEventListener('online', handleOnline);
-      window.removeEventListener('offline', handleOffline);
-      if (animationRef.current) cancelAnimationFrame(animationRef.current);
+      document.removeEventListener('visibilitychange', onVis);
+      if (animationRef.current) {
+        cancelAnimationFrame(animationRef.current);
+        animationRef.current = null;
+      }
     };
   }, [isPlaying]);
 
   const togglePlay = () => {
-    // Resume Audio Context (Browser Policy)
     radio.resumeContext();
-
     if (isPlaying) {
       radio.pause();
-      setIsServerSleeping(false);
     } else {
-      setSleepBannerDismissed(false);
       radio.play();
     }
     setIsPlaying(!isPlaying);
@@ -540,19 +482,14 @@ function App() {
               <span className="w-2 h-2 rounded-full bg-[#ff3333] animate-pulse"></span>
               <div className="h-px flex-1 bg-gradient-to-r from-[#ff3333]/50 to-transparent"></div>
               <span className="text-[#ff3333] font-bold text-sm md:text-base uppercase tracking-widest whitespace-nowrap">
-                Contacting Server
+                Loading Playlist
               </span>
               <div className="h-px flex-1 bg-gradient-to-l from-[#ff3333]/50 to-transparent"></div>
               <span className="w-2 h-2 rounded-full bg-[#ff3333] animate-pulse"></span>
             </div>
             
             <div className="text-gray-400 text-xs md:text-sm font-medium tracking-wide mt-2">
-              <span>Powering up audio engines. Please wait </span>
-              <span className="text-white font-bold">{sleepCountdown}s</span>
-              <span>...</span>
-            </div>
-            <div className="text-red-400 text-xs font-semibold tracking-wide mt-1">
-              <span>Please refresh site</span>
+              <span>Preparing live stream...</span>
             </div>
           </div>
 
@@ -616,7 +553,7 @@ function App() {
             <div className={`flex items-center space-x-2 px-3 py-1.5 rounded-full bg-gray-900/90 border border-white/10 shadow-lg transition-all duration-300 ${isBuffering ? 'animate-pulse border-yellow-500/50' : ''}`}>
               <div className={`w-1.5 h-1.5 rounded-full ${isBuffering ? 'bg-yellow-500' : (!isOnline ? 'bg-red-500' : 'bg-emerald-400')}`}></div>
               <span className={`text-[9px] uppercase tracking-widest font-bold ${isBuffering ? 'text-yellow-500' : (!isOnline ? 'text-red-500' : 'text-emerald-400')}`}>
-                {isServerSleeping ? 'Waking Server...' : (isBuffering ? 'Reconnecting...' : (!isOnline ? 'Unstable' : 'Stable'))}
+                {isBuffering ? 'Reconnecting...' : (!isOnline ? 'Unstable' : 'Stable')}
               </span>
             </div>
 
@@ -650,10 +587,10 @@ function App() {
         <div className="absolute top-6 right-6 z-20 flex flex-col items-end gap-1">
           <div className={`text-xs uppercase tracking-[2px] font-bold flex items-center gap-2 leading-none ${isLive ? 'text-red-500' : 'text-gray-500'}`}>
             {isPlaying && isLive && <span className="w-2 h-2 rounded-full bg-red-600 live-dot-anim relative top-[0.5px]"></span>}
-            <span>{isOfflineMode ? 'OFFLINE MODE' : (isPlaying ? (isServerSleeping ? 'WAKING UP...' : (isBuffering ? 'BUFFERING...' : 'LIVE')) : '')}</span>
+            <span>{isOfflineMode ? 'OFFLINE MODE' : (isPlaying ? (isBuffering ? 'BUFFERING...' : 'LIVE') : '')}</span>
           </div>
           {/* HD Radio Logo - Top Right */}
-          <img src="/hopRadio/hd-logo.png" alt="HD Radio" className={`h-5 opacity-90 mt-1 ${isOfflineMode ? 'grayscale brightness-50' : ''}`} />
+          <img src="/hopRadio/hd-radio.svg" alt="HD Radio" className={`h-5 opacity-90 mt-1 ${isOfflineMode ? 'grayscale brightness-50' : ''}`} />
           {/* Timer - Force Right Side (v3.0.11) */}
           {track && track.duration > 0 && (
             <div className="flex flex-col items-end mt-2 opacity-90">
@@ -665,53 +602,6 @@ function App() {
           )}
 
         </div>
-
-        {/* Server Sleep 15s Countdown Overlay/Banner (v3.2.7) */}
-        {isServerSleeping && !isOfflineMode && !isPlaying && !sleepBannerDismissed && (
-          <div className="w-full max-w-xs md:max-w-sm bg-gradient-to-b from-red-950/95 via-gray-900/95 to-black/95 border border-red-500/40 rounded-2xl p-4 my-2 backdrop-blur-xl shadow-2xl flex flex-col items-center justify-center text-center animate-in fade-in zoom-in duration-300 relative z-30">
-            {/* Close Button X */}
-            <button
-              type="button"
-              onClick={() => {
-                setIsServerSleeping(false);
-                setSleepBannerDismissed(true);
-              }}
-              className="absolute top-3 right-3 p-1.5 rounded-full text-gray-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer z-10"
-              title="Cerrar anuncio"
-              aria-label="Cerrar anuncio"
-            >
-              <X size={16} />
-            </button>
-
-            <div className="flex items-center gap-2 mb-1">
-              <span className="w-2 h-2 rounded-full bg-yellow-400 animate-ping"></span>
-              <span className="text-[10px] uppercase font-bold tracking-widest text-yellow-400 bg-yellow-500/10 px-2.5 py-0.5 rounded-full border border-yellow-500/20">
-                15 sec. countdown
-              </span>
-            </div>
-            
-            <h3 className="text-sm md:text-base font-black tracking-tight text-white mb-0.5">
-              Waking up server
-            </h3>
-            
-            <div className="text-lg md:text-xl font-black text-white font-mono tracking-tight my-1">
-              <span className="text-red-500 text-2xl font-bold">{sleepCountdown}</span>
-              <span> to live Jamz!</span>
-            </div>
-
-            <p className="text-xs text-amber-300 font-semibold tracking-wide mt-1">
-              Please refresh site
-            </p>
-
-            <div className="w-full bg-gray-800/80 h-1.5 rounded-full overflow-hidden mt-2">
-              <div 
-                className="bg-gradient-to-r from-red-500 via-pink-500 to-red-400 h-full transition-all duration-1000 ease-linear"
-                style={{ width: `${(sleepCountdown / 15) * 100}%` }}
-              ></div>
-            </div>
-          </div>
-        )}
-
 
         {/* Play Button Container with Offline Controls */}
         <div className="flex items-center justify-center gap-6 mt-4 relative z-10">
